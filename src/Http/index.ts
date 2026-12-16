@@ -9,6 +9,10 @@ import { checkDatabaseReadiness, prisma } from '../db/prisma';
 import { AuthenticatedRequest, requireAdmin, requireAuth } from '../middleware/authMiddleware';
 import { AppError } from '../middleware/errorHandler';
 import { adminRouter } from '../modules/admin/adminRoutes';
+import { appointmentRouter } from '../modules/clinical/appointmentRoutes';
+import { consultationRouter } from '../modules/clinical/consultationRoutes';
+import { followUpRouter } from '../modules/clinical/followUpRoutes';
+import { patientRouter } from '../modules/clinical/patientRoutes';
 import { doctorRouter } from '../modules/doctors/doctorRoutes';
 import { hashPassword, issueWsTicket, signAccessToken, verifyPassword } from '../services/authService';
 import { ingestPdfFile } from '../services/pdfIngestionService';
@@ -366,6 +370,10 @@ router.post(
 
 router.use('/doctors', doctorRouter);
 router.use('/admin', adminRouter);
+router.use('/patients', patientRouter);
+router.use('/consultations', consultationRouter);
+router.use('/appointments', appointmentRouter);
+router.use('/follow-ups', followUpRouter);
 router.use('/questions', questionsRouter);
 router.use('/conversations', chatRouter);
 router.use('/rag', aiRateLimiter, ragRouter);

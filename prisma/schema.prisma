@@ -60,6 +60,34 @@ enum DocumentStatus {
   FAILED
 }
 
+enum RelationshipStatus {
+  ACTIVE
+  REVOKED
+}
+
+enum ConsentPurpose {
+  CLINICAL_CARE
+  LINK_ACCOUNT
+}
+
+enum ConsultationStatus {
+  DRAFT
+  COMPLETED
+}
+
+enum AppointmentStatus {
+  SCHEDULED
+  COMPLETED
+  CANCELLED
+  NO_SHOW
+}
+
+enum FollowUpStatus {
+  PENDING
+  COMPLETED
+  CANCELLED
+}
+
 model User {
   id           String   @id @default(uuid())
   username     String   @unique @db.VarChar(30)
@@ -78,6 +106,9 @@ model User {
   ownedClinics      Clinic[]           @relation("ClinicOwner")
   clinicMemberships ClinicMembership[]
   auditLogs         AuditLog[]         @relation("AuditActor")
+  linkedPatient     PatientProfile?    @relation("LinkedPatientUser")
+  consentUserLinks  ConsentRecord[]    @relation("ConsentLinkedUser")
+  recordedConsents  ConsentRecord[]    @relation("ConsentRecorder")
 
   @@map("users")
 }
@@ -103,6 +134,12 @@ model DoctorProfile {
   user       User  @relation("DoctorUser", fields: [userId], references: [id], onDelete: Cascade)
   reviewedBy User? @relation("DoctorReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
 
+  patientRelationships DoctorPatientRelationship[]
+  consultations        Consultation[]
+  clinicalNotes        ClinicalNote[]
+  appointments         Appointment[]
+  followUps            FollowUp[]
+
   @@index([verificationStatus])
   @@index([registrationNumber, registrationAuthority])
   @@map("doctor_profiles")
@@ -117,6 +154,12 @@ model Clinic {
 
   owner       User               @relation("ClinicOwner", fields: [ownerUserId], references: [id], onDelete: Cascade)
   memberships ClinicMembership[]
+  patients    PatientProfile[]
+  relationships DoctorPatientRelationship[]
+  consultations Consultation[]
+  clinicalNotes ClinicalNote[]
+  appointments  Appointment[]
+  followUps     FollowUp[]
 
   @@map("clinics")
 }
@@ -270,4 +313,165 @@ model DocumentChunk {
   @@unique([documentId, chunkIndex])
   @@index([documentId])
   @@map("document_chunks")
+}
+
+model PatientProfile {
+  id            String    @id @default(uuid())
+  clinicId      String    @map("clinic_id")
+  linkedUserId  String?   @unique @map("linked_user_id")
+  fullName      String    @map("full_name") @db.VarChar(120)
+  dateOfBirth   DateTime? @map("date_of_birth") @db.Date
+  age           Int?
+  gender        String?   @db.VarChar(40)
+  contactNumber String?   @map("contact_number") @db.VarChar(30)
+  email         String?   @db.VarChar(255)
+  occupation    String?   @db.VarChar(120)
+  generalNotes  String?   @map("general_notes") @db.Text
+  archivedAt    DateTime? @map("archived_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+
+  clinic        Clinic                      @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+  linkedUser    User?                       @relation("LinkedPatientUser", fields: [linkedUserId], references: [id], onDelete: SetNull)
+  relationships DoctorPatientRelationship[]
+  consents      ConsentRecord[]
+  consultations Consultation[]
+  clinicalNotes ClinicalNote[]
+  appointments  Appointment[]
+  followUps     FollowUp[]
+
+  @@index([clinicId, archivedAt])
+  @@index([clinicId, fullName])
+  @@map("patient_profiles")
+}
+
+model DoctorPatientRelationship {
+  id               String             @id @default(uuid())
+  doctorProfileId  String             @map("doctor_profile_id")
+  patientProfileId String             @map("patient_profile_id")
+  clinicId         String             @map("clinic_id")
+  status           RelationshipStatus @default(ACTIVE)
+  grantedAt        DateTime           @default(now()) @map("granted_at")
+  revokedAt        DateTime?          @map("revoked_at")
+
+  doctorProfile  DoctorProfile  @relation(fields: [doctorProfileId], references: [id], onDelete: Cascade)
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  clinic         Clinic         @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+
+  @@unique([doctorProfileId, patientProfileId])
+  @@index([clinicId, status])
+  @@map("doctor_patient_relationships")
+}
+
+model ConsentRecord {
+  id               String         @id @default(uuid())
+  patientProfileId String         @map("patient_profile_id")
+  userId           String?        @map("user_id")
+  recordedByUserId String?        @map("recorded_by_user_id")
+  purpose          ConsentPurpose
+  granted          Boolean        @default(true)
+  notes            String?        @db.Text
+  grantedAt        DateTime       @default(now()) @map("granted_at")
+  revokedAt        DateTime?      @map("revoked_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  linkedUser     User?          @relation("ConsentLinkedUser", fields: [userId], references: [id], onDelete: SetNull)
+  recordedBy     User?          @relation("ConsentRecorder", fields: [recordedByUserId], references: [id], onDelete: SetNull)
+
+  @@index([patientProfileId, purpose])
+  @@map("consent_records")
+}
+
+model Consultation {
+  id                       String             @id @default(uuid())
+  patientProfileId         String             @map("patient_profile_id")
+  doctorProfileId          String             @map("doctor_profile_id")
+  clinicId                 String             @map("clinic_id")
+  consultationDate         DateTime           @default(now()) @map("consultation_date")
+  chiefComplaints          String             @map("chief_complaints") @db.Text
+  relevantHistory          String?            @map("relevant_history") @db.Text
+  practitionerObservations String?            @map("practitioner_observations") @db.Text
+  clinicalNotes            String?            @map("clinical_notes") @db.Text
+  recommendations          String?            @db.Text
+  followUpDate             DateTime?          @map("follow_up_date")
+  status                   ConsultationStatus @default(DRAFT)
+  completedAt              DateTime?          @map("completed_at")
+  createdAt                DateTime           @default(now()) @map("created_at")
+  updatedAt                DateTime           @updatedAt @map("updated_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  doctorProfile  DoctorProfile  @relation(fields: [doctorProfileId], references: [id], onDelete: Cascade)
+  clinic         Clinic         @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+  notes          ClinicalNote[]
+  followUps      FollowUp[]
+
+  @@index([clinicId, doctorProfileId, consultationDate(sort: Desc)])
+  @@index([patientProfileId, consultationDate(sort: Desc)])
+  @@map("consultations")
+}
+
+model ClinicalNote {
+  id               String   @id @default(uuid())
+  patientProfileId String   @map("patient_profile_id")
+  authorDoctorId   String   @map("author_doctor_id")
+  clinicId         String   @map("clinic_id")
+  consultationId   String?  @map("consultation_id")
+  noteType         String   @default("GENERAL") @map("note_type") @db.VarChar(30)
+  content          String   @db.Text
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  authorDoctor   DoctorProfile  @relation(fields: [authorDoctorId], references: [id], onDelete: Cascade)
+  clinic         Clinic         @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+  consultation   Consultation?  @relation(fields: [consultationId], references: [id], onDelete: SetNull)
+
+  @@index([patientProfileId, createdAt(sort: Desc)])
+  @@index([clinicId, authorDoctorId])
+  @@map("clinical_notes")
+}
+
+model Appointment {
+  id               String            @id @default(uuid())
+  patientProfileId String            @map("patient_profile_id")
+  doctorProfileId  String            @map("doctor_profile_id")
+  clinicId         String            @map("clinic_id")
+  scheduledAt      DateTime          @map("scheduled_at")
+  durationMinutes  Int               @default(30) @map("duration_minutes")
+  reason           String            @db.VarChar(255)
+  notes            String?           @db.Text
+  status           AppointmentStatus @default(SCHEDULED)
+  createdAt        DateTime          @default(now()) @map("created_at")
+  updatedAt        DateTime          @updatedAt @map("updated_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  doctorProfile  DoctorProfile  @relation(fields: [doctorProfileId], references: [id], onDelete: Cascade)
+  clinic         Clinic         @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+
+  @@index([clinicId, doctorProfileId, scheduledAt])
+  @@index([patientProfileId, scheduledAt(sort: Desc)])
+  @@map("appointments")
+}
+
+model FollowUp {
+  id               String         @id @default(uuid())
+  patientProfileId String         @map("patient_profile_id")
+  doctorProfileId  String         @map("doctor_profile_id")
+  clinicId         String         @map("clinic_id")
+  consultationId   String?        @map("consultation_id")
+  dueDate          DateTime       @map("due_date")
+  instructions     String         @db.Text
+  status           FollowUpStatus @default(PENDING)
+  completedAt      DateTime?      @map("completed_at")
+  createdAt        DateTime       @default(now()) @map("created_at")
+  updatedAt        DateTime       @updatedAt @map("updated_at")
+
+  patientProfile PatientProfile @relation(fields: [patientProfileId], references: [id], onDelete: Cascade)
+  doctorProfile  DoctorProfile  @relation(fields: [doctorProfileId], references: [id], onDelete: Cascade)
+  clinic         Clinic         @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+  consultation   Consultation?  @relation(fields: [consultationId], references: [id], onDelete: SetNull)
+
+  @@index([clinicId, doctorProfileId, status, dueDate])
+  @@index([patientProfileId, dueDate])
+  @@map("follow_ups")
 }

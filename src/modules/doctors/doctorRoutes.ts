@@ -294,7 +294,7 @@ doctorRouter.put(
   }
 );
 
-// GET /api/doctors/dashboard -> VERIFIED doctor workspace overview (real empty baseline for M7.1)
+// GET /api/doctors/dashboard -> VERIFIED doctor workspace overview (real DB-derived metrics & lists)
 doctorRouter.get(
   '/dashboard',
   requireAuth,
@@ -305,21 +305,138 @@ doctorRouter.get(
         where: { userId: req.auth!.userId },
       });
 
-      const clinic = await prisma.clinic.findUnique({
-        where: { ownerUserId: req.auth!.userId },
-        select: { id: true, name: true, createdAt: true },
+      const membership = await prisma.clinicMembership.findFirst({
+        where: { userId: req.auth!.userId, active: true },
+        include: { clinic: { select: { id: true, name: true, createdAt: true } } },
+        orderBy: { createdAt: 'asc' },
       });
+
+      const clinic = membership?.clinic ?? null;
+      const doctorProfileId = req.auth!.doctorProfileId;
+
+      if (!clinic || !doctorProfileId) {
+        res.json({
+          doctorProfile,
+          clinic,
+          metrics: {
+            authorizedPatients: 0,
+            appointmentsToday: 0,
+            upcomingAppointments: 0,
+            completedConsultations: 0,
+            pendingFollowUps: 0,
+            overdueFollowUps: 0,
+          },
+          recentPatients: [],
+          recentConsultations: [],
+          upcomingAppointmentsList: [],
+          followUpAlerts: [],
+        });
+        return;
+      }
+
+      const now = new Date();
+      const startOfToday = new Date(now);
+      startOfToday.setHours(0, 0, 0, 0);
+      const endOfToday = new Date(startOfToday);
+      endOfToday.setDate(endOfToday.getDate() + 1);
+
+      const patientScope = {
+        clinicId: clinic.id,
+        archivedAt: null,
+        relationships: {
+          some: { doctorProfileId, clinicId: clinic.id, status: 'ACTIVE' as const },
+        },
+      };
+
+      const [
+        authorizedPatients,
+        appointmentsToday,
+        upcomingAppointments,
+        completedConsultations,
+        pendingFollowUps,
+        overdueFollowUps,
+        recentPatients,
+        recentConsultations,
+        upcomingAppointmentsList,
+        followUpAlerts,
+      ] = await prisma.$transaction([
+        prisma.patientProfile.count({ where: patientScope }),
+        prisma.appointment.count({
+          where: {
+            clinicId: clinic.id,
+            doctorProfileId,
+            status: 'SCHEDULED',
+            scheduledAt: { gte: startOfToday, lt: endOfToday },
+          },
+        }),
+        prisma.appointment.count({
+          where: {
+            clinicId: clinic.id,
+            doctorProfileId,
+            status: 'SCHEDULED',
+            scheduledAt: { gte: startOfToday },
+          },
+        }),
+        prisma.consultation.count({
+          where: { clinicId: clinic.id, doctorProfileId, status: 'COMPLETED' },
+        }),
+        prisma.followUp.count({
+          where: { clinicId: clinic.id, doctorProfileId, status: 'PENDING' },
+        }),
+        prisma.followUp.count({
+          where: {
+            clinicId: clinic.id,
+            doctorProfileId,
+            status: 'PENDING',
+            dueDate: { lt: startOfToday },
+          },
+        }),
+        prisma.patientProfile.findMany({
+          where: patientScope,
+          orderBy: { createdAt: 'desc' },
+          take: 5,
+          select: { id: true, fullName: true, age: true, gender: true, contactNumber: true, createdAt: true },
+        }),
+        prisma.consultation.findMany({
+          where: { clinicId: clinic.id, doctorProfileId },
+          orderBy: { consultationDate: 'desc' },
+          take: 5,
+          include: { patientProfile: { select: { id: true, fullName: true } } },
+        }),
+        prisma.appointment.findMany({
+          where: {
+            clinicId: clinic.id,
+            doctorProfileId,
+            status: 'SCHEDULED',
+            scheduledAt: { gte: startOfToday },
+          },
+          orderBy: { scheduledAt: 'asc' },
+          take: 5,
+          include: { patientProfile: { select: { id: true, fullName: true } } },
+        }),
+        prisma.followUp.findMany({
+          where: { clinicId: clinic.id, doctorProfileId, status: 'PENDING' },
+          orderBy: { dueDate: 'asc' },
+          take: 5,
+          include: { patientProfile: { select: { id: true, fullName: true } } },
+        }),
+      ]);
 
       res.json({
         doctorProfile,
         clinic,
         metrics: {
-          authorizedPatients: 0,
-          appointmentsToday: 0,
-          completedAssessments: 0,
-          pendingAssessments: 0,
-          upcomingFollowUps: 0,
+          authorizedPatients,
+          appointmentsToday,
+          upcomingAppointments,
+          completedConsultations,
+          pendingFollowUps,
+          overdueFollowUps,
         },
+        recentPatients,
+        recentConsultations,
+        upcomingAppointmentsList,
+        followUpAlerts,
       });
     } catch (err) {
       next(err);
