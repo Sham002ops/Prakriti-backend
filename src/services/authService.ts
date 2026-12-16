@@ -4,6 +4,7 @@ import { SignJWT, jwtVerify, JWTPayload } from 'jose';
 import { Role } from '@prisma/client';
 import { env } from '../config/env';
 import { prisma } from '../db/prisma';
+import { AppError } from '../middleware/errorHandler';
 
 const JWT_ISSUER = 'prakriti-parikshan-api';
 const JWT_AUDIENCE = 'prakriti-parikshan-client';
@@ -56,7 +57,7 @@ export async function verifyAccessToken(token: string): Promise<AccessTokenPaylo
   if (
     typeof payload.sub !== 'string' ||
     !payload.sub ||
-    (payload.role !== 'USER' && payload.role !== 'ADMIN') ||
+    (payload.role !== 'USER' && payload.role !== 'DOCTOR' && payload.role !== 'ADMIN') ||
     typeof payload.tokenVersion !== 'number'
   ) {
     throw new Error('Malformed token claims');
@@ -73,11 +74,27 @@ export async function issueWsTicket(userId: string): Promise<{
   ticket: string;
   expiresAt: Date;
 }> {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      id: true,
+      role: true,
+      doctorProfile: { select: { verificationStatus: true } },
+    },
+  });
+
+  if (!user) {
+    throw new AppError(401, 'UNAUTHORIZED', 'User not found');
+  }
+
+  if (user.role === 'DOCTOR' && user.doctorProfile?.verificationStatus === 'SUSPENDED') {
+    throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Suspended doctor accounts cannot open AI sessions');
+  }
+
   const rawTicket = crypto.randomBytes(32).toString('hex');
   const ticketHash = hashTicket(rawTicket);
   const expiresAt = new Date(Date.now() + WS_TICKET_TTL_MS);
 
-  // Opportunistic cleanup of expired tickets for this user
   await prisma.wsTicket.deleteMany({
     where: {
       OR: [{ expiresAt: { lt: new Date() } }, { usedAt: { not: null } }],
@@ -108,14 +125,28 @@ export async function consumeWsTicket(rawTicket: string): Promise<{
 
   const ticketRecord = await prisma.wsTicket.findUnique({
     where: { ticketHash },
-    include: { user: { select: { id: true, role: true } } },
+    include: {
+      user: {
+        select: {
+          id: true,
+          role: true,
+          doctorProfile: { select: { verificationStatus: true } },
+        },
+      },
+    },
   });
 
   if (!ticketRecord || ticketRecord.usedAt !== null || ticketRecord.expiresAt <= now) {
     return null;
   }
 
-  // Atomic single-use claim
+  if (
+    ticketRecord.user.role === 'DOCTOR' &&
+    ticketRecord.user.doctorProfile?.verificationStatus === 'SUSPENDED'
+  ) {
+    return null;
+  }
+
   const claimed = await prisma.wsTicket.updateMany({
     where: {
       id: ticketRecord.id,

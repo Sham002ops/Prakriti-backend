@@ -73,7 +73,16 @@ export async function ingestPdfFile(params: {
       };
     }
 
-    const parsed = await pdfParse(buffer);
+    let parsed: Awaited<ReturnType<typeof pdfParse>>;
+    try {
+      parsed = await pdfParse(buffer);
+    } catch {
+      throw new AppError(
+        400,
+        'INVALID_PDF',
+        'Uploaded file has an invalid or unreadable PDF structure'
+      );
+    }
     const extractedText = parsed.text?.trim() || '';
     if (!extractedText) {
       throw new AppError(400, 'EMPTY_PDF_TEXT', 'PDF contains no extractable text');

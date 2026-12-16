@@ -8,6 +8,12 @@ import { env, isGeminiConfigured } from '../config/env';
 import { checkDatabaseReadiness, prisma } from '../db/prisma';
 import { AuthenticatedRequest, requireAdmin, requireAuth } from '../middleware/authMiddleware';
 import { AppError } from '../middleware/errorHandler';
+import { adminRouter } from '../modules/admin/adminRoutes';
+import { appointmentRouter } from '../modules/clinical/appointmentRoutes';
+import { consultationRouter } from '../modules/clinical/consultationRoutes';
+import { followUpRouter } from '../modules/clinical/followUpRoutes';
+import { patientRouter } from '../modules/clinical/patientRoutes';
+import { doctorRouter } from '../modules/doctors/doctorRoutes';
 import { hashPassword, issueWsTicket, signAccessToken, verifyPassword } from '../services/authService';
 import { ingestPdfFile } from '../services/pdfIngestionService';
 import { chatRouter } from './routes/chatRoutes';
@@ -22,7 +28,7 @@ fs.mkdirSync(uploadsDir, { recursive: true });
 const upload = multer({
   dest: uploadsDir,
   limits: {
-    fileSize: 10 * 1024 * 1024, // 10 MB max
+    fileSize: 10 * 1024 * 1024,
     files: 1,
   },
   fileFilter: (req, file, cb) => {
@@ -62,31 +68,33 @@ const aiRateLimiter = rateLimit({
   },
 });
 
-const signupSchema = z.object({
-  username: z
-    .string()
-    .trim()
-    .min(3, { message: 'Username must be at least 3 characters' })
-    .max(30, { message: 'Username should not contain more than 30 characters' })
-    .regex(/^[a-zA-Z0-9_]+$/, {
-      message: 'Username can only contain letters, numbers, and underscores',
-    }),
-  email: z
-    .string()
-    .trim()
-    .toLowerCase()
-    .email({ message: 'Invalid email format' })
-    .min(3)
-    .max(255, { message: 'Email should not contain more than 255 characters' }),
-  password: z
-    .string()
-    .min(8, { message: 'Password must be at least 8 characters' })
-    .max(128, { message: 'Password must not exceed 128 characters' })
-    .regex(/[A-Z]/, { message: 'Password must contain at least one capital letter' })
-    .regex(/[a-z]/, { message: 'Password must contain at least one lowercase letter' })
-    .regex(/[0-9]/, { message: 'Password must contain at least one number' })
-    .regex(/[^a-zA-Z0-9]/, { message: 'Password must contain at least one special character' }),
-});
+const signupSchema = z
+  .object({
+    username: z
+      .string()
+      .trim()
+      .min(3, { message: 'Username must be at least 3 characters' })
+      .max(30, { message: 'Username should not contain more than 30 characters' })
+      .regex(/^[a-zA-Z0-9_]+$/, {
+        message: 'Username can only contain letters, numbers, and underscores',
+      }),
+    email: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .email({ message: 'Invalid email format' })
+      .min(3)
+      .max(255, { message: 'Email should not contain more than 255 characters' }),
+    password: z
+      .string()
+      .min(8, { message: 'Password must be at least 8 characters' })
+      .max(128, { message: 'Password must not exceed 128 characters' })
+      .regex(/[A-Z]/, { message: 'Password must contain at least one capital letter' })
+      .regex(/[a-z]/, { message: 'Password must contain at least one lowercase letter' })
+      .regex(/[0-9]/, { message: 'Password must contain at least one number' })
+      .regex(/[^a-zA-Z0-9]/, { message: 'Password must contain at least one special character' }),
+  })
+  .strict();
 
 const signinSchema = z.object({
   username: z.string().trim().min(1, { message: 'Username is required' }).max(30),
@@ -103,12 +111,10 @@ const uploadQuerySchema = z.object({
     .transform((v) => v === 'true'),
 });
 
-// Liveness inside /api
 router.get('/health', (_req: Request, res: Response) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
-// Readiness inside /api
 router.get('/ready', async (_req: Request, res: Response) => {
   const db = await checkDatabaseReadiness();
   const ready = db.connected && db.pgvectorEnabled;
@@ -128,7 +134,7 @@ router.get('/ready', async (_req: Request, res: Response) => {
   });
 });
 
-// POST /api/signup
+// POST /api/signup -> patient (USER) registration; strictly rejects extra/privilege fields
 router.post(
   '/signup',
   authRateLimiter,
@@ -180,7 +186,7 @@ router.post(
   }
 );
 
-// POST /api/signin
+// POST /api/signin -> compatible with USER, DOCTOR, and ADMIN accounts
 router.post(
   '/signin',
   authRateLimiter,
@@ -205,6 +211,15 @@ router.post(
           passwordHash: true,
           role: true,
           tokenVersion: true,
+          doctorProfile: {
+            select: {
+              id: true,
+              fullName: true,
+              verificationStatus: true,
+              clinicName: true,
+              rejectionReason: true,
+            },
+          },
         },
       });
 
@@ -232,6 +247,13 @@ router.post(
           username: user.username,
           email: user.email,
           role: user.role,
+          ...(user.doctorProfile
+            ? {
+                doctorVerificationStatus: user.doctorProfile.verificationStatus,
+                doctorProfileId: user.doctorProfile.id,
+                fullName: user.doctorProfile.fullName,
+              }
+            : {}),
         },
       });
     } catch (err) {
@@ -240,17 +262,47 @@ router.post(
   }
 );
 
-// GET /api/me -> validate active session
+// GET /api/me -> validate active session using fresh database state
 router.get('/me', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   try {
     const user = await prisma.user.findUnique({
       where: { id: req.auth!.userId },
-      select: { id: true, username: true, email: true, role: true, createdAt: true },
+      select: {
+        id: true,
+        username: true,
+        email: true,
+        role: true,
+        createdAt: true,
+        doctorProfile: {
+          select: {
+            id: true,
+            fullName: true,
+            verificationStatus: true,
+            clinicName: true,
+            rejectionReason: true,
+          },
+        },
+      },
     });
     if (!user) {
       throw new AppError(401, 'SESSION_REVOKED', 'User not found');
     }
-    res.json({ user });
+    res.json({
+      user: {
+        id: user.id,
+        username: user.username,
+        email: user.email,
+        role: user.role,
+        createdAt: user.createdAt,
+        ...(user.doctorProfile
+          ? {
+              doctorVerificationStatus: user.doctorProfile.verificationStatus,
+              doctorProfileId: user.doctorProfile.id,
+              fullName: user.doctorProfile.fullName,
+            }
+          : {}),
+      },
+    });
   } catch (err) {
     next(err);
   }
@@ -316,6 +368,12 @@ router.post(
   }
 );
 
+router.use('/doctors', doctorRouter);
+router.use('/admin', adminRouter);
+router.use('/patients', patientRouter);
+router.use('/consultations', consultationRouter);
+router.use('/appointments', appointmentRouter);
+router.use('/follow-ups', followUpRouter);
 router.use('/questions', questionsRouter);
 router.use('/conversations', chatRouter);
 router.use('/rag', aiRateLimiter, ragRouter);

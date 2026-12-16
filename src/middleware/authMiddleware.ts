@@ -1,5 +1,5 @@
 import { NextFunction, Request, Response } from 'express';
-import { Role } from '@prisma/client';
+import { DoctorVerificationStatus, Role } from '@prisma/client';
 import { prisma } from '../db/prisma';
 import { verifyAccessToken } from '../services/authService';
 import { AppError } from './errorHandler';
@@ -9,6 +9,8 @@ export interface AuthenticatedRequest extends Request {
     userId: string;
     role: Role;
     username: string;
+    doctorProfileId?: string;
+    doctorVerificationStatus?: DoctorVerificationStatus;
   };
 }
 
@@ -42,7 +44,18 @@ export async function requireAuth(
 
     const user = await prisma.user.findUnique({
       where: { id: payload.sub },
-      select: { id: true, username: true, role: true, tokenVersion: true },
+      select: {
+        id: true,
+        username: true,
+        role: true,
+        tokenVersion: true,
+        doctorProfile: {
+          select: {
+            id: true,
+            verificationStatus: true,
+          },
+        },
+      },
     });
 
     if (!user || user.tokenVersion !== payload.tokenVersion) {
@@ -53,6 +66,12 @@ export async function requireAuth(
       userId: user.id,
       role: user.role,
       username: user.username,
+      ...(user.doctorProfile
+        ? {
+            doctorProfileId: user.doctorProfile.id,
+            doctorVerificationStatus: user.doctorProfile.verificationStatus,
+          }
+        : {}),
     };
     next();
   } catch (err) {
@@ -71,6 +90,48 @@ export function requireAdmin(
   }
   if (req.auth.role !== 'ADMIN') {
     next(new AppError(403, 'FORBIDDEN', 'Administrator access is required'));
+    return;
+  }
+  next();
+}
+
+export function requireDoctorRole(
+  req: AuthenticatedRequest,
+  _res: Response,
+  next: NextFunction
+): void {
+  if (!req.auth) {
+    next(new AppError(401, 'UNAUTHORIZED', 'Authentication token is required'));
+    return;
+  }
+  if (req.auth.role !== 'DOCTOR') {
+    next(new AppError(403, 'FORBIDDEN', 'Doctor role is required'));
+    return;
+  }
+  next();
+}
+
+export function requireVerifiedDoctor(
+  req: AuthenticatedRequest,
+  _res: Response,
+  next: NextFunction
+): void {
+  if (!req.auth) {
+    next(new AppError(401, 'UNAUTHORIZED', 'Authentication token is required'));
+    return;
+  }
+  if (req.auth.role !== 'DOCTOR') {
+    next(new AppError(403, 'FORBIDDEN', 'Doctor account is required'));
+    return;
+  }
+  if (req.auth.doctorVerificationStatus !== 'VERIFIED') {
+    next(
+      new AppError(
+        403,
+        'DOCTOR_NOT_VERIFIED',
+        `Doctor verification status is ${req.auth.doctorVerificationStatus ?? 'PENDING'}. Verified status is required for clinical access.`
+      )
+    );
     return;
   }
   next();
