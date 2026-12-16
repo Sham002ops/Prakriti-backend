@@ -38,6 +38,22 @@ function sendJson(ws: WebSocket, payload: Record<string, unknown>): void {
   }
 }
 
+const activeUserSockets = new Map<string, Set<WebSocket>>();
+
+export function closeUserWebSockets(userId: string, reason = 'Session access revoked'): void {
+  const sockets = activeUserSockets.get(userId);
+  if (!sockets) return;
+  for (const ws of sockets) {
+    sendJson(ws, { type: 'error', error: reason });
+    try {
+      ws.close(1008, reason);
+    } catch {
+      // ignore close errors
+    }
+  }
+  activeUserSockets.delete(userId);
+}
+
 export function setupWebSocket(server: HttpServer): WebSocketServer {
   const wss = new WebSocketServer({
     server,
@@ -90,6 +106,9 @@ export function setupWebSocket(server: HttpServer): WebSocketServer {
         }
 
         userId = claimed.userId;
+        const set = activeUserSockets.get(claimed.userId) ?? new Set<WebSocket>();
+        set.add(ws);
+        activeUserSockets.set(claimed.userId, set);
         return claimed.userId;
       } catch {
         sendJson(ws, { type: 'error', error: 'Authentication failed' });
@@ -105,6 +124,11 @@ export function setupWebSocket(server: HttpServer): WebSocketServer {
       }
       if (userId) {
         activeUserGenerations.delete(userId);
+        const set = activeUserSockets.get(userId);
+        if (set) {
+          set.delete(ws);
+          if (set.size === 0) activeUserSockets.delete(userId);
+        }
       }
     };
 

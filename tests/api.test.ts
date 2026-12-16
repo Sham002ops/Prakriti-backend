@@ -19,6 +19,24 @@ const mockPrisma = vi.hoisted(() => ({
     findFirst: vi.fn(),
     findUnique: vi.fn(),
     create: vi.fn(),
+    update: vi.fn(),
+  },
+  doctorProfile: {
+    findUnique: vi.fn(),
+    findMany: vi.fn(),
+    count: vi.fn(),
+    create: vi.fn(),
+    update: vi.fn(),
+  },
+  clinic: {
+    findUnique: vi.fn(),
+    upsert: vi.fn(),
+  },
+  clinicMembership: {
+    upsert: vi.fn(),
+  },
+  auditLog: {
+    create: vi.fn(),
   },
   conversation: {
     findMany: vi.fn(),
@@ -194,9 +212,15 @@ describe('Prakriti Backend HTTP API', () => {
       const token = await signAccessToken({ userId: 'user-1', role: 'USER', tokenVersion: 0 });
       mockPrisma.user.findUnique.mockResolvedValueOnce({
         id: 'user-1',
-        username: 'doctor_asha',
+        username: 'asha',
         role: 'USER',
         tokenVersion: 0,
+        doctorProfile: null,
+      });
+      mockPrisma.user.findUnique.mockResolvedValueOnce({
+        id: 'user-1',
+        role: 'USER',
+        doctorProfile: null,
       });
       mockPrisma.wsTicket.deleteMany.mockResolvedValueOnce({ count: 0 });
       mockPrisma.wsTicket.create.mockResolvedValueOnce({ id: 't1' });

@@ -10,7 +10,21 @@ datasource db {
 
 enum Role {
   USER
+  DOCTOR
   ADMIN
+}
+
+enum DoctorVerificationStatus {
+  PENDING
+  VERIFIED
+  REJECTED
+  SUSPENDED
+}
+
+enum ClinicRole {
+  OWNER
+  PRACTITIONER
+  STAFF
 }
 
 enum MessageRole {
@@ -47,31 +61,110 @@ enum DocumentStatus {
 }
 
 model User {
-  id           String         @id @default(uuid())
-  username     String         @unique @db.VarChar(30)
-  email        String         @unique @db.VarChar(255)
-  passwordHash String         @map("password_hash")
-  role         Role           @default(USER)
-  tokenVersion Int            @default(0) @map("token_version")
-  createdAt    DateTime       @default(now()) @map("created_at")
-  updatedAt    DateTime       @updatedAt @map("updated_at")
+  id           String   @id @default(uuid())
+  username     String   @unique @db.VarChar(30)
+  email        String   @unique @db.VarChar(255)
+  passwordHash String   @map("password_hash")
+  role         Role     @default(USER)
+  tokenVersion Int      @default(0) @map("token_version")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
 
-  conversations Conversation[]
-  wsTickets     WsTicket[]
-  documents     Document[]
+  conversations     Conversation[]
+  wsTickets         WsTicket[]
+  documents         Document[]
+  doctorProfile     DoctorProfile?     @relation("DoctorUser")
+  reviewedDoctors   DoctorProfile[]    @relation("DoctorReviewer")
+  ownedClinics      Clinic[]           @relation("ClinicOwner")
+  clinicMemberships ClinicMembership[]
+  auditLogs         AuditLog[]         @relation("AuditActor")
 
   @@map("users")
 }
 
-model Conversation {
-  id        String    @id @default(uuid())
-  userId    String    @map("user_id")
-  title     String?   @db.VarChar(160)
-  createdAt DateTime  @default(now()) @map("created_at")
-  updatedAt DateTime  @updatedAt @map("updated_at")
+model DoctorProfile {
+  id                    String                   @id @default(uuid())
+  userId                String                   @unique @map("user_id")
+  fullName              String                   @map("full_name") @db.VarChar(120)
+  email                 String                   @db.VarChar(255)
+  qualification         String                   @db.VarChar(160)
+  specialization        String                   @db.VarChar(160)
+  registrationNumber    String                   @map("registration_number") @db.VarChar(100)
+  registrationAuthority String                   @map("registration_authority") @db.VarChar(160)
+  clinicName            String                   @map("clinic_name") @db.VarChar(160)
+  bio                   String?                  @db.Text
+  verificationStatus    DoctorVerificationStatus @default(PENDING) @map("verification_status")
+  reviewedById          String?                  @map("reviewed_by_id")
+  reviewedAt            DateTime?                @map("reviewed_at")
+  rejectionReason       String?                  @map("rejection_reason") @db.Text
+  createdAt             DateTime                 @default(now()) @map("created_at")
+  updatedAt             DateTime                 @updatedAt @map("updated_at")
 
-  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  messages  Message[]
+  user       User  @relation("DoctorUser", fields: [userId], references: [id], onDelete: Cascade)
+  reviewedBy User? @relation("DoctorReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  @@index([verificationStatus])
+  @@index([registrationNumber, registrationAuthority])
+  @@map("doctor_profiles")
+}
+
+model Clinic {
+  id          String   @id @default(uuid())
+  name        String   @db.VarChar(160)
+  ownerUserId String   @unique @map("owner_user_id")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  owner       User               @relation("ClinicOwner", fields: [ownerUserId], references: [id], onDelete: Cascade)
+  memberships ClinicMembership[]
+
+  @@map("clinics")
+}
+
+model ClinicMembership {
+  id         String     @id @default(uuid())
+  clinicId   String     @map("clinic_id")
+  userId     String     @map("user_id")
+  clinicRole ClinicRole @default(OWNER) @map("clinic_role")
+  active     Boolean    @default(true)
+  createdAt  DateTime   @default(now()) @map("created_at")
+  updatedAt  DateTime   @updatedAt @map("updated_at")
+
+  clinic Clinic @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([clinicId, userId])
+  @@index([userId, active])
+  @@map("clinic_memberships")
+}
+
+model AuditLog {
+  id           String   @id @default(uuid())
+  actorUserId  String?  @map("actor_user_id")
+  action       String   @db.VarChar(100)
+  resourceType String   @map("resource_type") @db.VarChar(80)
+  resourceId   String?  @map("resource_id") @db.VarChar(120)
+  metadata     Json?
+  ipAddress    String?  @map("ip_address") @db.VarChar(64)
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  actor User? @relation("AuditActor", fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([actorUserId, createdAt(sort: Desc)])
+  @@index([resourceType, resourceId])
+  @@index([action, createdAt(sort: Desc)])
+  @@map("audit_logs")
+}
+
+model Conversation {
+  id        String   @id @default(uuid())
+  userId    String   @map("user_id")
+  title     String?  @db.VarChar(160)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages Message[]
 
   @@index([userId, updatedAt(sort: Desc)])
   @@map("conversations")
@@ -86,7 +179,7 @@ model Message {
   citations      Json?
   createdAt      DateTime         @default(now()) @map("created_at")
 
-  conversation   Conversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
 
   @@index([conversationId, createdAt(sort: Asc)])
   @@map("messages")
@@ -100,7 +193,7 @@ model WsTicket {
   usedAt     DateTime? @map("used_at")
   createdAt  DateTime  @default(now()) @map("created_at")
 
-  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([expiresAt])
   @@index([userId])
@@ -118,7 +211,7 @@ model Question {
   createdAt          DateTime         @default(now()) @map("created_at")
   updatedAt          DateTime         @updatedAt @map("updated_at")
 
-  options            QuestionOption[]
+  options QuestionOption[]
 
   @@unique([section, displayOrder])
   @@index([active, displayOrder])
@@ -126,15 +219,15 @@ model Question {
 }
 
 model QuestionOption {
-  id            String   @id @default(uuid())
-  questionId    Int      @map("question_id")
-  optionText    String   @map("option_text") @db.Text
+  id            String  @id @default(uuid())
+  questionId    Int     @map("question_id")
+  optionText    String  @map("option_text") @db.Text
   dosha         Dosha
-  weight        Int      @default(1)
-  displayOrder  Int      @map("display_order")
-  isPlaceholder Boolean  @default(false) @map("is_placeholder")
+  weight        Int     @default(1)
+  displayOrder  Int     @map("display_order")
+  isPlaceholder Boolean @default(false) @map("is_placeholder")
 
-  question      Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  question Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
 
   @@unique([questionId, displayOrder])
   @@index([questionId])
@@ -154,25 +247,25 @@ model Document {
   createdAt        DateTime       @default(now()) @map("created_at")
   updatedAt        DateTime       @updatedAt @map("updated_at")
 
-  uploadedBy       User?          @relation(fields: [uploadedById], references: [id], onDelete: SetNull)
-  chunks           DocumentChunk[]
+  uploadedBy User?           @relation(fields: [uploadedById], references: [id], onDelete: SetNull)
+  chunks     DocumentChunk[]
 
   @@index([subject, approvedForRag])
   @@map("documents")
 }
 
 model DocumentChunk {
-  id             String                     @id @default(uuid())
-  documentId     String                     @map("document_id")
-  chunkText      String                     @map("chunk_text") @db.Text
-  chunkIndex     Int                        @map("chunk_index")
-  pageNumber     Int?                       @map("page_number")
+  id             String                      @id @default(uuid())
+  documentId     String                      @map("document_id")
+  chunkText      String                      @map("chunk_text") @db.Text
+  chunkIndex     Int                         @map("chunk_index")
+  pageNumber     Int?                        @map("page_number")
   metadata       Json?
   embedding      Unsupported("vector(768)")?
-  embeddingModel String                     @map("embedding_model") @db.VarChar(100)
-  createdAt      DateTime                   @default(now()) @map("created_at")
+  embeddingModel String                      @map("embedding_model") @db.VarChar(100)
+  createdAt      DateTime                    @default(now()) @map("created_at")
 
-  document       Document                   @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
 
   @@unique([documentId, chunkIndex])
   @@index([documentId])
