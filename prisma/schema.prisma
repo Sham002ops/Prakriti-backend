@@ -89,14 +89,17 @@ enum FollowUpStatus {
 }
 
 model User {
-  id           String   @id @default(uuid())
-  username     String   @unique @db.VarChar(30)
-  email        String   @unique @db.VarChar(255)
-  passwordHash String   @map("password_hash")
-  role         Role     @default(USER)
-  tokenVersion Int      @default(0) @map("token_version")
-  createdAt    DateTime @default(now()) @map("created_at")
-  updatedAt    DateTime @updatedAt @map("updated_at")
+  id                 String    @id @default(uuid())
+  username           String    @unique @db.VarChar(30)
+  email              String    @unique @db.VarChar(255)
+  passwordHash       String    @map("password_hash")
+  role               Role      @default(USER)
+  tokenVersion       Int       @default(0) @map("token_version")
+  isDemo             Boolean   @default(false) @map("is_demo")
+  demoExpiresAt      DateTime? @map("demo_expires_at")
+  demoAiMessagesUsed Int       @default(0) @map("demo_ai_messages_used")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime  @updatedAt @map("updated_at")
 
   conversations     Conversation[]
   wsTickets         WsTicket[]
@@ -110,6 +113,7 @@ model User {
   consentUserLinks  ConsentRecord[]    @relation("ConsentLinkedUser")
   recordedConsents  ConsentRecord[]    @relation("ConsentRecorder")
 
+  @@index([isDemo, demoExpiresAt])
   @@map("users")
 }
 

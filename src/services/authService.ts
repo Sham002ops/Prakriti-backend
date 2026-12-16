@@ -33,17 +33,20 @@ export async function signAccessToken(params: {
   userId: string;
   role: Role;
   tokenVersion: number;
+  expiresIn?: string;
+  isDemo?: boolean;
 }): Promise<string> {
   return new SignJWT({
     role: params.role,
     tokenVersion: params.tokenVersion,
+    ...(params.isDemo ? { isDemo: true } : {}),
   })
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setSubject(params.userId)
     .setIssuer(JWT_ISSUER)
     .setAudience(JWT_AUDIENCE)
     .setIssuedAt()
-    .setExpirationTime(JWT_EXPIRATION)
+    .setExpirationTime(params.expiresIn ?? JWT_EXPIRATION)
     .sign(getSecretKey());
 }
 
@@ -79,12 +82,18 @@ export async function issueWsTicket(userId: string): Promise<{
     select: {
       id: true,
       role: true,
+      isDemo: true,
+      demoExpiresAt: true,
       doctorProfile: { select: { verificationStatus: true } },
     },
   });
 
   if (!user) {
     throw new AppError(401, 'UNAUTHORIZED', 'User not found');
+  }
+
+  if (user.isDemo && (!user.demoExpiresAt || user.demoExpiresAt <= new Date())) {
+    throw new AppError(401, 'DEMO_SESSION_EXPIRED', 'Demo session has expired');
   }
 
   if (user.role === 'DOCTOR' && user.doctorProfile?.verificationStatus === 'SUSPENDED') {
@@ -115,6 +124,8 @@ export async function issueWsTicket(userId: string): Promise<{
 export async function consumeWsTicket(rawTicket: string): Promise<{
   userId: string;
   role: Role;
+  isDemo?: boolean;
+  demoExpiresAt?: Date | null;
 } | null> {
   if (!rawTicket || rawTicket.length < 32) {
     return null;
@@ -130,6 +141,8 @@ export async function consumeWsTicket(rawTicket: string): Promise<{
         select: {
           id: true,
           role: true,
+          isDemo: true,
+          demoExpiresAt: true,
           doctorProfile: { select: { verificationStatus: true } },
         },
       },
@@ -137,6 +150,13 @@ export async function consumeWsTicket(rawTicket: string): Promise<{
   });
 
   if (!ticketRecord || ticketRecord.usedAt !== null || ticketRecord.expiresAt <= now) {
+    return null;
+  }
+
+  if (
+    ticketRecord.user.isDemo &&
+    (!ticketRecord.user.demoExpiresAt || ticketRecord.user.demoExpiresAt <= now)
+  ) {
     return null;
   }
 
@@ -163,5 +183,7 @@ export async function consumeWsTicket(rawTicket: string): Promise<{
   return {
     userId: ticketRecord.user.id,
     role: ticketRecord.user.role,
+    isDemo: ticketRecord.user.isDemo,
+    demoExpiresAt: ticketRecord.user.demoExpiresAt,
   };
 }

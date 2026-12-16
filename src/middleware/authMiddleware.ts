@@ -9,6 +9,9 @@ export interface AuthenticatedRequest extends Request {
     userId: string;
     role: Role;
     username: string;
+    isDemo: boolean;
+    demoExpiresAt: Date | null;
+    demoAiMessagesUsed: number;
     doctorProfileId?: string;
     doctorVerificationStatus?: DoctorVerificationStatus;
   };
@@ -49,6 +52,9 @@ export async function requireAuth(
         username: true,
         role: true,
         tokenVersion: true,
+        isDemo: true,
+        demoExpiresAt: true,
+        demoAiMessagesUsed: true,
         doctorProfile: {
           select: {
             id: true,
@@ -62,10 +68,21 @@ export async function requireAuth(
       throw new AppError(401, 'SESSION_REVOKED', 'Session is no longer valid');
     }
 
+    if (user.isDemo && (!user.demoExpiresAt || user.demoExpiresAt <= new Date())) {
+      throw new AppError(
+        401,
+        'DEMO_SESSION_EXPIRED',
+        'Demo session has expired. Start a new demo session to continue.'
+      );
+    }
+
     req.auth = {
       userId: user.id,
       role: user.role,
       username: user.username,
+      isDemo: user.isDemo,
+      demoExpiresAt: user.demoExpiresAt,
+      demoAiMessagesUsed: user.demoAiMessagesUsed,
       ...(user.doctorProfile
         ? {
             doctorProfileId: user.doctorProfile.id,
