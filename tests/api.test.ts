@@ -286,7 +286,7 @@ describe('Prakriti Backend HTTP API', () => {
       expect(pdfRes.status).toBe(403);
     });
 
-    it('allows admin to upload valid PDF, chunks, embeds, stores, and cleans up temp file', async () => {
+    it('rejects non-PDF and malformed PDF uploads with HTTP 400, cleans up temp files, and persists nothing', async () => {
       const adminToken = await signAccessToken({ userId: 'admin-1', role: 'ADMIN', tokenVersion: 0 });
       mockPrisma.user.findUnique.mockResolvedValue({
         id: 'admin-1',
@@ -295,27 +295,103 @@ describe('Prakriti Backend HTTP API', () => {
         tokenVersion: 0,
       });
 
-      const badPdf = path.join(os.tmpdir(), `bad-upload-${Date.now()}.txt`);
-      fs.writeFileSync(badPdf, 'not a pdf');
-      const badRes = await request(app)
+      const uploadsDir = path.resolve(process.cwd(), 'uploads');
+      const beforeUploads = fs.existsSync(uploadsDir) ? fs.readdirSync(uploadsDir) : [];
+
+      const badExt = path.join(os.tmpdir(), `bad-upload-${Date.now()}.txt`);
+      fs.writeFileSync(badExt, 'not a pdf');
+      const badExtRes = await request(app)
         .post('/api/upload-pdf?subject=Ayurveda')
         .set('Authorization', `Bearer ${adminToken}`)
-        .attach('file', badPdf);
-      fs.unlinkSync(badPdf);
-      expect(badRes.status).toBe(400);
+        .attach('file', badExt);
+      fs.unlinkSync(badExt);
+      expect(badExtRes.status).toBe(400);
+      expect(badExtRes.body.error).toBe('INVALID_FILE_TYPE');
 
-      const validPdf = path.join(os.tmpdir(), `valid-upload-${Date.now()}.pdf`);
-      fs.writeFileSync(validPdf, '%PDF-1.7\nInvalidBodyWillMock');
+      const malformedPdf = path.join(os.tmpdir(), `malformed-upload-${Date.now()}.pdf`);
+      fs.writeFileSync(malformedPdf, '%PDF-1.7\nInvalidBodyWithoutXref');
       mockPrisma.document.findUnique.mockResolvedValueOnce(null);
 
-      // Mock pdf-parse/lib/pdf-parse or ingestPdfFile behavior cleanly via vectorService + geminiService
-      // Here we verify missing-PDF-text / valid PDF header check cleanly without touching live Gemini
-      const invalidContentRes = await request(app)
+      const malformedRes = await request(app)
         .post('/api/upload-pdf?subject=Ayurveda')
         .set('Authorization', `Bearer ${adminToken}`)
-        .attach('file', validPdf);
-      fs.unlinkSync(validPdf);
-      expect([400, 500]).toContain(invalidContentRes.status);
+        .attach('file', malformedPdf);
+      fs.unlinkSync(malformedPdf);
+
+      expect(malformedRes.status).toBe(400);
+      expect(malformedRes.body.error).toBe('INVALID_PDF');
+      expect(malformedRes.body.message).toBe('Uploaded file has an invalid or unreadable PDF structure');
+      expect(mockPrisma.document.create).not.toHaveBeenCalled();
+      expect(mockPrisma.$executeRaw).not.toHaveBeenCalled();
+
+      const afterUploads = fs.existsSync(uploadsDir) ? fs.readdirSync(uploadsDir) : [];
+      expect(afterUploads.length).toBe(beforeUploads.length);
+    });
+
+    it('allows admin to upload valid synthetic PDF, extracts text, chunks, embeds, stores unapproved by default, and cleans up temp file', async () => {
+      const adminToken = await signAccessToken({ userId: 'admin-1', role: 'ADMIN', tokenVersion: 0 });
+      mockPrisma.user.findUnique.mockResolvedValue({
+        id: 'admin-1',
+        username: 'admin_vaidya',
+        role: 'ADMIN',
+        tokenVersion: 0,
+      });
+
+      const fixturePdfPath = path.resolve(__dirname, 'fixtures', 'synthetic-sample.pdf');
+      const syntheticPdfPath = path.join(os.tmpdir(), `synthetic-valid-${Date.now()}.pdf`);
+      fs.copyFileSync(fixturePdfPath, syntheticPdfPath);
+
+      mockPrisma.document.findUnique.mockResolvedValueOnce(null);
+      const fakeVector = Array.from({ length: 768 }, () => 0.01);
+      const embedSpy = vi.spyOn(geminiService, 'embedTexts').mockResolvedValueOnce([fakeVector]);
+
+      const txMock = {
+        document: {
+          create: vi.fn().mockResolvedValueOnce({ id: 'doc-syn-1' }),
+          update: vi.fn().mockResolvedValueOnce({ id: 'doc-syn-1', status: 'COMPLETED' }),
+        },
+        $executeRaw: vi.fn().mockResolvedValue(1),
+      };
+      mockPrisma.$transaction.mockImplementationOnce(async (cb: (tx: typeof txMock) => unknown) => cb(txMock));
+
+      const uploadsDir = path.resolve(process.cwd(), 'uploads');
+      const beforeUploads = fs.existsSync(uploadsDir) ? fs.readdirSync(uploadsDir) : [];
+
+      const validRes = await request(app)
+        .post('/api/upload-pdf?subject=Ayurveda&title=SyntheticNote')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .attach('file', syntheticPdfPath);
+      fs.unlinkSync(syntheticPdfPath);
+
+      expect(validRes.status, `Body: ${JSON.stringify(validRes.body)}`).toBe(201);
+      expect(validRes.body).toMatchObject({
+        success: true,
+        documentId: 'doc-syn-1',
+        chunksStored: 1,
+        duplicate: false,
+      });
+      expect(embedSpy).toHaveBeenCalledWith(
+        ['Synthetic Ayurvedic Dosha equilibrium educational summary.'],
+        'RETRIEVAL_DOCUMENT'
+      );
+      expect(txMock.document.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            subject: 'Ayurveda',
+            title: 'SyntheticNote',
+            approvedForRag: false,
+            uploadedById: 'admin-1',
+          }),
+        })
+      );
+      expect(txMock.$executeRaw).toHaveBeenCalledTimes(1);
+      expect(txMock.document.update).toHaveBeenCalledWith({
+        where: { id: 'doc-syn-1' },
+        data: { status: 'COMPLETED' },
+      });
+
+      const afterUploads = fs.existsSync(uploadsDir) ? fs.readdirSync(uploadsDir) : [];
+      expect(afterUploads.length).toBe(beforeUploads.length);
     });
   });
 

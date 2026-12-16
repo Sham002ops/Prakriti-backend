@@ -101,3 +101,31 @@ ALTER TABLE "clinic_memberships" ADD CONSTRAINT "clinic_memberships_user_id_fkey
 
 ALTER TABLE "audit_logs" ADD CONSTRAINT "audit_logs_actor_user_id_fkey"
     FOREIGN KEY ("actor_user_id") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+
+-- 9. Enable Row Level Security (default-deny for Supabase Data API roles) and restrict public grants
+ALTER TABLE public."doctor_profiles" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public."clinics" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public."clinic_memberships" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public."audit_logs" ENABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+        REVOKE ALL ON TABLE public."doctor_profiles" FROM anon;
+        REVOKE ALL ON TABLE public."clinics" FROM anon;
+        REVOKE ALL ON TABLE public."clinic_memberships" FROM anon;
+        REVOKE ALL ON TABLE public."audit_logs" FROM anon;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+        REVOKE ALL ON TABLE public."doctor_profiles" FROM authenticated;
+        REVOKE ALL ON TABLE public."clinics" FROM authenticated;
+        REVOKE ALL ON TABLE public."clinic_memberships" FROM authenticated;
+        REVOKE ALL ON TABLE public."audit_logs" FROM authenticated;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'PUBLIC') THEN
+        REVOKE ALL ON TABLE public."doctor_profiles" FROM PUBLIC;
+        REVOKE ALL ON TABLE public."clinics" FROM PUBLIC;
+        REVOKE ALL ON TABLE public."clinic_memberships" FROM PUBLIC;
+        REVOKE ALL ON TABLE public."audit_logs" FROM PUBLIC;
+    END IF;
+END $$;

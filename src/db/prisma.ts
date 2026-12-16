@@ -5,9 +5,34 @@ const globalForPrisma = globalThis as unknown as {
   prisma?: PrismaClient;
 };
 
+function resolveDatabaseUrl(rawUrl: string): string | undefined {
+  if (!rawUrl) return undefined;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.port === '6543' && !parsed.searchParams.has('pgbouncer')) {
+      parsed.searchParams.set('pgbouncer', 'true');
+    }
+    if (!parsed.searchParams.has('connect_timeout')) {
+      parsed.searchParams.set('connect_timeout', '45');
+    }
+    if (!parsed.searchParams.has('connection_limit')) {
+      parsed.searchParams.set('connection_limit', '5');
+    }
+    if (!parsed.searchParams.has('pool_timeout')) {
+      parsed.searchParams.set('pool_timeout', '45');
+    }
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
+const resolvedDbUrl = resolveDatabaseUrl(env.DATABASE_URL);
+
 export const prisma: PrismaClient =
   globalForPrisma.prisma ??
   new PrismaClient({
+    ...(resolvedDbUrl ? { datasources: { db: { url: resolvedDbUrl } } } : {}),
     log: env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
   });
 
