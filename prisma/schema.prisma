@@ -1,0 +1,180 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum Role {
+  USER
+  ADMIN
+}
+
+enum MessageRole {
+  USER
+  ASSISTANT
+  SYSTEM
+}
+
+enum GenerationStatus {
+  PENDING
+  STREAMING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum Dosha {
+  VATA
+  PITTA
+  KAPHA
+}
+
+enum QuestionCategory {
+  DARSHAN
+  PRASHNA_FUNCTIONAL
+  PRASHNA_PSYCHOLOGICAL
+}
+
+enum DocumentStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+model User {
+  id           String         @id @default(uuid())
+  username     String         @unique @db.VarChar(30)
+  email        String         @unique @db.VarChar(255)
+  passwordHash String         @map("password_hash")
+  role         Role           @default(USER)
+  tokenVersion Int            @default(0) @map("token_version")
+  createdAt    DateTime       @default(now()) @map("created_at")
+  updatedAt    DateTime       @updatedAt @map("updated_at")
+
+  conversations Conversation[]
+  wsTickets     WsTicket[]
+  documents     Document[]
+
+  @@map("users")
+}
+
+model Conversation {
+  id        String    @id @default(uuid())
+  userId    String    @map("user_id")
+  title     String?   @db.VarChar(160)
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages  Message[]
+
+  @@index([userId, updatedAt(sort: Desc)])
+  @@map("conversations")
+}
+
+model Message {
+  id             String           @id @default(uuid())
+  conversationId String           @map("conversation_id")
+  role           MessageRole
+  content        String           @db.Text
+  status         GenerationStatus @default(COMPLETED)
+  citations      Json?
+  createdAt      DateTime         @default(now()) @map("created_at")
+
+  conversation   Conversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt(sort: Asc)])
+  @@map("messages")
+}
+
+model WsTicket {
+  id         String    @id @default(uuid())
+  ticketHash String    @unique @map("ticket_hash") @db.VarChar(64)
+  userId     String    @map("user_id")
+  expiresAt  DateTime  @map("expires_at")
+  usedAt     DateTime? @map("used_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt])
+  @@index([userId])
+  @@map("ws_tickets")
+}
+
+model Question {
+  id                 Int              @id
+  section            QuestionCategory
+  parameter          String           @db.VarChar(120)
+  questionText       String           @map("question_text") @db.Text
+  displayOrder       Int              @map("display_order")
+  active             Boolean          @default(true)
+  clinicalReviewNote String?          @map("clinical_review_note") @db.Text
+  createdAt          DateTime         @default(now()) @map("created_at")
+  updatedAt          DateTime         @updatedAt @map("updated_at")
+
+  options            QuestionOption[]
+
+  @@unique([section, displayOrder])
+  @@index([active, displayOrder])
+  @@map("questions")
+}
+
+model QuestionOption {
+  id            String   @id @default(uuid())
+  questionId    Int      @map("question_id")
+  optionText    String   @map("option_text") @db.Text
+  dosha         Dosha
+  weight        Int      @default(1)
+  displayOrder  Int      @map("display_order")
+  isPlaceholder Boolean  @default(false) @map("is_placeholder")
+
+  question      Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+
+  @@unique([questionId, displayOrder])
+  @@index([questionId])
+  @@map("question_options")
+}
+
+model Document {
+  id               String         @id @default(uuid())
+  title            String         @db.VarChar(255)
+  source           String         @db.VarChar(255)
+  subject          String         @db.VarChar(120)
+  originalFilename String         @map("original_filename") @db.VarChar(255)
+  contentChecksum  String         @unique @map("content_checksum") @db.VarChar(64)
+  status           DocumentStatus @default(PENDING)
+  approvedForRag   Boolean        @default(false) @map("approved_for_rag")
+  uploadedById     String?        @map("uploaded_by_id")
+  createdAt        DateTime       @default(now()) @map("created_at")
+  updatedAt        DateTime       @updatedAt @map("updated_at")
+
+  uploadedBy       User?          @relation(fields: [uploadedById], references: [id], onDelete: SetNull)
+  chunks           DocumentChunk[]
+
+  @@index([subject, approvedForRag])
+  @@map("documents")
+}
+
+model DocumentChunk {
+  id             String                     @id @default(uuid())
+  documentId     String                     @map("document_id")
+  chunkText      String                     @map("chunk_text") @db.Text
+  chunkIndex     Int                        @map("chunk_index")
+  pageNumber     Int?                       @map("page_number")
+  metadata       Json?
+  embedding      Unsupported("vector(768)")?
+  embeddingModel String                     @map("embedding_model") @db.VarChar(100)
+  createdAt      DateTime                   @default(now()) @map("created_at")
+
+  document       Document                   @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@unique([documentId, chunkIndex])
+  @@index([documentId])
+  @@map("document_chunks")
+}

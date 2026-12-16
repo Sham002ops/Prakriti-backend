@@ -1,198 +1,323 @@
-import express, { Request, Response } from 'express';
-import cors from 'cors';
-import dotenv from 'dotenv';
-import { OpenAI } from 'openai';
+import express, { Request, Response, NextFunction } from 'express';
+import { rateLimit } from 'express-rate-limit';
 import multer from 'multer';
-import { extractTextFromPDF } from './textFromPdf';
-import { chunkText } from './ChunkText';
-import { createChunkSchema } from '../db/createSchema';
-import weaviateClient  from '../lib/weaviateClient';
-import searchRoutes from './routes/searchRoutes';
-import 'dotenv/config';
-const JWT_PASSWORD = process.env.JWT_PASSWORD || "defaultPassword";
-import z from 'zod'
-import { UserModel } from '../db/db';
-import bcrypt from 'bcrypt';
-import jwt from 'jsonwebtoken';
-
-dotenv.config();
+import path from 'path';
+import fs from 'fs';
+import { z } from 'zod';
+import { env, isGeminiConfigured } from '../config/env';
+import { checkDatabaseReadiness, prisma } from '../db/prisma';
+import { AuthenticatedRequest, requireAdmin, requireAuth } from '../middleware/authMiddleware';
+import { AppError } from '../middleware/errorHandler';
+import { hashPassword, issueWsTicket, signAccessToken, verifyPassword } from '../services/authService';
+import { ingestPdfFile } from '../services/pdfIngestionService';
+import { chatRouter } from './routes/chatRoutes';
+import { questionsRouter } from './routes/questionsRoutes';
+import { ragRouter } from './routes/ragRoutes';
 
 const router = express.Router();
 
-const openai = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY,
-});
+const uploadsDir = path.resolve(process.cwd(), 'uploads');
+fs.mkdirSync(uploadsDir, { recursive: true });
 
-const upload = multer({ dest: 'uploads/' });
-
-// Health check endpoint
-router.get("/health", (req: Request, res: Response) => {
-  res.json({ status: "ok", timestamp: new Date().toISOString() });
-});
-
-// SIGNUP ROUTE - FIXED
-router.post("/signup", async (req: Request, res: Response) => {
-  try {
-    // Fixed: Added username to validation schema
-    const requiredBody = z.object({
-      username: z.string()
-        .min(3, { message: "Username must be at least 3 characters" })
-        .max(30, { message: "Username should not contain more than 30 characters" }),
-      email: z.string()
-        .email({ message: "Invalid email format" })
-        .min(3)
-        .max(50, { message: "Email should not contain more than 50 characters" }),
-      password: z.string()
-        .min(8, { message: "Password must be at least 8 characters" })
-        .regex(/[A-Z]/, { message: "Password must contain at least one capital letter" })
-        .regex(/[a-z]/, { message: "Password must contain at least one lowercase letter" })
-        .regex(/[0-9]/, { message: "Password must contain at least one number" })
-        .regex(/[@#$%^&*(){}<>?:"]/, { message: "Password must contain at least one special character" })
-    });
-
-    const passDataWithSuccess = requiredBody.safeParse(req.body);
-
-    if (!passDataWithSuccess.success) {
-      res.status(400).json({
-        message: "Incorrect format",
-        error: passDataWithSuccess.error.errors
-      });
+const upload = multer({
+  dest: uploadsDir,
+  limits: {
+    fileSize: 10 * 1024 * 1024, // 10 MB max
+    files: 1,
+  },
+  fileFilter: (req, file, cb) => {
+    const isPdfMime = file.mimetype === 'application/pdf' || file.mimetype === 'application/x-pdf';
+    const isPdfExt = file.originalname.toLowerCase().endsWith('.pdf');
+    if (!isPdfMime && !isPdfExt) {
+      (req as Request & { fileValidationError?: string }).fileValidationError =
+        'Only PDF files are allowed';
+      cb(null, false);
       return;
     }
+    cb(null, true);
+  },
+});
 
-    const { email, password, username } = req.body;
-    const hashedPassword = await bcrypt.hash(password, 5);
+const authRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: env.NODE_ENV === 'test' ? 1000 : 30,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: {
+    error: 'RATE_LIMIT_EXCEEDED',
+    code: 'RATE_LIMIT_EXCEEDED',
+    message: 'Too many authentication attempts. Please try again later.',
+  },
+});
 
+const aiRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: env.NODE_ENV === 'test' ? 1000 : 20,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: {
+    error: 'AI_RATE_LIMIT_EXCEEDED',
+    code: 'AI_RATE_LIMIT_EXCEEDED',
+    message: 'Too many AI requests. Please wait a moment and try again.',
+  },
+});
+
+const signupSchema = z.object({
+  username: z
+    .string()
+    .trim()
+    .min(3, { message: 'Username must be at least 3 characters' })
+    .max(30, { message: 'Username should not contain more than 30 characters' })
+    .regex(/^[a-zA-Z0-9_]+$/, {
+      message: 'Username can only contain letters, numbers, and underscores',
+    }),
+  email: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .email({ message: 'Invalid email format' })
+    .min(3)
+    .max(255, { message: 'Email should not contain more than 255 characters' }),
+  password: z
+    .string()
+    .min(8, { message: 'Password must be at least 8 characters' })
+    .max(128, { message: 'Password must not exceed 128 characters' })
+    .regex(/[A-Z]/, { message: 'Password must contain at least one capital letter' })
+    .regex(/[a-z]/, { message: 'Password must contain at least one lowercase letter' })
+    .regex(/[0-9]/, { message: 'Password must contain at least one number' })
+    .regex(/[^a-zA-Z0-9]/, { message: 'Password must contain at least one special character' }),
+});
+
+const signinSchema = z.object({
+  username: z.string().trim().min(1, { message: 'Username is required' }).max(30),
+  password: z.string().min(1, { message: 'Password is required' }).max(128),
+});
+
+const uploadQuerySchema = z.object({
+  subject: z.string().trim().min(1, 'Subject query parameter is required').max(120),
+  title: z.string().trim().max(255).optional(),
+  source: z.string().trim().max(255).optional(),
+  approvedForRag: z
+    .enum(['true', 'false'])
+    .optional()
+    .transform((v) => v === 'true'),
+});
+
+// Liveness inside /api
+router.get('/health', (_req: Request, res: Response) => {
+  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+// Readiness inside /api
+router.get('/ready', async (_req: Request, res: Response) => {
+  const db = await checkDatabaseReadiness();
+  const ready = db.connected && db.pgvectorEnabled;
+  res.status(ready ? 200 : 503).json({
+    status: ready ? 'ready' : 'degraded',
+    database: {
+      configured: db.configured,
+      connected: db.connected,
+      pgvectorEnabled: db.pgvectorEnabled,
+    },
+    ai: {
+      configured: isGeminiConfigured(),
+      chatModel: env.GEMINI_CHAT_MODEL,
+      embeddingModel: env.GEMINI_EMBEDDING_MODEL,
+    },
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// POST /api/signup
+router.post(
+  '/signup',
+  authRateLimiter,
+  async (req: Request, res: Response, next: NextFunction) => {
     try {
-      await UserModel.create({
-        username: username,
-        password: hashedPassword,
-        email: email
+      const parsed = signupSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          message: 'Incorrect format',
+          error: parsed.error.errors,
+        });
+        return;
+      }
+
+      const { username, email, password } = parsed.data;
+      const existing = await prisma.user.findFirst({
+        where: {
+          OR: [{ username }, { email }],
+        },
+        select: { id: true, username: true, email: true },
+      });
+
+      if (existing) {
+        res.status(409).json({
+          message:
+            existing.username === username
+              ? 'Username already exists'
+              : 'An account with this email already exists',
+        });
+        return;
+      }
+
+      const passwordHash = await hashPassword(password);
+      await prisma.user.create({
+        data: {
+          username,
+          email,
+          passwordHash,
+          role: 'USER',
+        },
+      });
+
+      res.status(201).json({
+        message: 'User signed up',
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// POST /api/signin
+router.post(
+  '/signin',
+  authRateLimiter,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = signinSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          message: 'Incorrect format',
+          error: parsed.error.errors,
+        });
+        return;
+      }
+
+      const { username, password } = parsed.data;
+      const user = await prisma.user.findUnique({
+        where: { username },
+        select: {
+          id: true,
+          username: true,
+          email: true,
+          passwordHash: true,
+          role: true,
+          tokenVersion: true,
+        },
+      });
+
+      if (!user) {
+        res.status(401).json({ message: 'Invalid username or password' });
+        return;
+      }
+
+      const passwordMatch = await verifyPassword(password, user.passwordHash);
+      if (!passwordMatch) {
+        res.status(401).json({ message: 'Invalid username or password' });
+        return;
+      }
+
+      const token = await signAccessToken({
+        userId: user.id,
+        role: user.role,
+        tokenVersion: user.tokenVersion,
       });
 
       res.json({
-        message: "User signed up"
+        token,
+        user: {
+          id: user.id,
+          username: user.username,
+          email: user.email,
+          role: user.role,
+        },
       });
-      return;
-    } catch (e: any) {
-      console.error("Database error:", e);
-      res.status(411).json({
-        message: "User already exists"
-      });
-      return;
+    } catch (err) {
+      next(err);
     }
-  } catch (error) {
-    console.error("Signup error:", error);
-    res.status(500).json({ message: "Internal server error" });
-    return;
   }
-});
+);
 
-// SIGNIN ROUTE - FIXED
-router.post("/signin", async (req: Request, res: Response) => {
+// GET /api/me -> validate active session
+router.get('/me', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   try {
-    const { username, password } = req.body;
-    
-    const validationResult = z.object({
-      username: z.string().min(3).max(30),
-      password: z.string()
-        .min(8)
-        .regex(/[A-Z]/)
-        .regex(/[a-z]/)
-        .regex(/[0-9]/)
-        .regex(/[@#$%^&*(){}<>?:"]/),
-    }).safeParse(req.body);
-
-    if (!validationResult.success) {
-      res.status(400).json({
-        message: "Incorrect format",
-        error: validationResult.error.errors
-      });
-      return;
+    const user = await prisma.user.findUnique({
+      where: { id: req.auth!.userId },
+      select: { id: true, username: true, email: true, role: true, createdAt: true },
+    });
+    if (!user) {
+      throw new AppError(401, 'SESSION_REVOKED', 'User not found');
     }
-
-    const userExists = await UserModel.findOne({ username: username }).select('password');
-    
-    if (!userExists) {
-      res.status(403).json({ message: "Incorrect credentials" });
-      return;
-    }
-
-    const passwordMatch = await bcrypt.compare(password, userExists.password as string);
-    
-    if (!passwordMatch) {
-      res.status(403).json({
-        message: "Incorrect credentials"
-      });
-      return;
-    }
-
-    const token = jwt.sign(
-      { id: userExists._id },
-      JWT_PASSWORD as string,
-      { expiresIn: "7d" }
-    );
-
-    res.json({ token });
-    return;
-  } catch (error) {
-    console.error("Signin error:", error);
-    res.status(500).json({ message: "Internal server error" });
-    return;
-  }
-});
-
-router.post('/upload-pdf', upload.single('file'), async (req, res) => {
-  try {
-    const subject = req.query.subject;
-
-    if (!req.file || !subject) {
-      res.status(400).json({ error: 'No file uploaded' });
-      return;
-    }
-
-    const filePath = req.file.path;
-    const text = await extractTextFromPDF(filePath);
-    const chunks = chunkText(text, 400);
-
-    const enrichedChunks = await Promise.all(
-      chunks.map(async (chunk) => {
-        const topicPrompt = `Identify the main topic of the following content. Respond with only 2-4 words representing the topic.\n\n"${chunk}"`;
-
-        const topicResponse = await openai.chat.completions.create({
-          model: 'gpt-3.5-turbo',
-          messages: [{ role: 'user', content: topicPrompt }],
-          temperature: 0.5,
-        });
-
-        const topic = topicResponse.choices[0].message?.content?.trim() || 'Unknown';
-        console.log("chunk : ", chunk, "topic: ", topic, "subject: ", subject);
-
-        return { text: chunk, topic, subject };
-      })
-    );
-
-    await Promise.all(
-      enrichedChunks.map(async ({ text, topic }) => {
-        await weaviateClient.data
-          .creator()
-          .withClassName('Chunk')
-          .withProperties({
-            content: text,
-            topic: topic,
-            subject: subject,
-          })
-          .do();
-      })
-    );
-
-    res.json({ success: true, chunksStored: enrichedChunks.length });
+    res.json({ user });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to process PDF' });
+    next(err);
   }
 });
 
-router.use('/fun', searchRoutes);
+// POST /api/ws-ticket -> single-use short-lived WebSocket authentication ticket
+router.post(
+  '/ws-ticket',
+  requireAuth,
+  async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const { ticket, expiresAt } = await issueWsTicket(req.auth!.userId);
+      res.status(201).json({
+        ticket,
+        expiresAt: expiresAt.toISOString(),
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// POST /api/upload-pdf -> Admin-only PDF ingestion into Supabase pgvector
+router.post(
+  '/upload-pdf',
+  requireAuth,
+  requireAdmin,
+  aiRateLimiter,
+  upload.single('file'),
+  async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const validationErr = (req as Request & { fileValidationError?: string }).fileValidationError;
+      if (validationErr) {
+        throw new AppError(400, 'INVALID_FILE_TYPE', validationErr);
+      }
+      if (!req.file) {
+        throw new AppError(400, 'MISSING_FILE', 'A PDF file upload field named "file" is required');
+      }
+
+      const queryParsed = uploadQuerySchema.safeParse(req.query);
+      if (!queryParsed.success) {
+        await fs.promises.unlink(req.file.path).catch(() => undefined);
+        throw queryParsed.error;
+      }
+
+      const result = await ingestPdfFile({
+        filePath: req.file.path,
+        originalFilename: req.file.originalname,
+        subject: queryParsed.data.subject,
+        title: queryParsed.data.title,
+        source: queryParsed.data.source,
+        approvedForRag: queryParsed.data.approvedForRag ?? false,
+        uploadedById: req.auth!.userId,
+      });
+
+      res.status(result.duplicate ? 200 : 201).json({
+        success: true,
+        ...result,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.use('/questions', questionsRouter);
+router.use('/conversations', chatRouter);
+router.use('/rag', aiRateLimiter, ragRouter);
 
 export default router;
