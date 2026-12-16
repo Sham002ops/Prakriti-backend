@@ -539,6 +539,13 @@ patientRouter.post(
   '/:id/consent-link',
   async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
+      if (req.auth?.isDemo) {
+        throw new AppError(
+          403,
+          'DEMO_LINK_DISABLED',
+          'Linking real user accounts is disabled in Demo Mode.'
+        );
+      }
       const ctx = await resolveDoctorClinicContext(req);
       const patientId = z.string().uuid('Invalid patient ID').parse(req.params.id);
       const existing = await assertAuthorizedPatient(patientId, ctx);

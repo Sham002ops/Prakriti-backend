@@ -1,7 +1,7 @@
 import { Server as HttpServer } from 'http';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
-import { getAllowedOrigins, isGeminiConfigured } from '../config/env';
+import { env, getAllowedOrigins, isGeminiConfigured } from '../config/env';
 import { prisma } from '../db/prisma';
 import { AppError } from '../middleware/errorHandler';
 import { consumeWsTicket } from '../services/authService';
@@ -62,6 +62,20 @@ export function setupWebSocket(server: HttpServer): WebSocketServer {
 
   const activeUserGenerations = new Set<string>();
   const userRateWindows = new Map<string, { count: number; resetAt: number }>();
+  let globalDemoHourWindow = { count: 0, resetAt: Date.now() + 60 * 60 * 1000 };
+
+  const consumeGlobalDemoQuota = (): boolean => {
+    const now = Date.now();
+    if (now >= globalDemoHourWindow.resetAt) {
+      globalDemoHourWindow = { count: 1, resetAt: now + 60 * 60 * 1000 };
+      return true;
+    }
+    if (globalDemoHourWindow.count >= env.DEMO_GLOBAL_AI_HOURLY_CAP) {
+      return false;
+    }
+    globalDemoHourWindow.count += 1;
+    return true;
+  };
 
   const checkRateLimit = (userId: string): boolean => {
     const now = Date.now();
@@ -85,6 +99,7 @@ export function setupWebSocket(server: HttpServer): WebSocketServer {
     }
 
     let userId: string | null = null;
+    let isDemoUser = false;
     let activeAbortController: AbortController | null = null;
 
     const authPromise = (async (): Promise<string | null> => {
@@ -106,6 +121,7 @@ export function setupWebSocket(server: HttpServer): WebSocketServer {
         }
 
         userId = claimed.userId;
+        isDemoUser = Boolean(claimed.isDemo);
         const set = activeUserSockets.get(claimed.userId) ?? new Set<WebSocket>();
         set.add(ws);
         activeUserSockets.set(claimed.userId, set);
@@ -195,8 +211,63 @@ export function setupWebSocket(server: HttpServer): WebSocketServer {
       let assistantMessageId: string | null = null;
       let fullAnswer = '';
       let citations: RagCitation[] = [];
+      let demoAiRemaining: number | undefined;
 
       try {
+        // Enforce demo session expiry + per-session and global demo AI quota caps
+        if (isDemoUser) {
+          const caller = await prisma.user.findUnique({
+            where: { id: authedUserId },
+            select: {
+              id: true,
+              isDemo: true,
+              demoExpiresAt: true,
+              demoAiMessagesUsed: true,
+            },
+          });
+
+          if (!caller || !caller.isDemo || !caller.demoExpiresAt || caller.demoExpiresAt <= new Date()) {
+            sendJson(ws, {
+              type: 'error',
+              code: 'DEMO_SESSION_EXPIRED',
+              error: 'Demo session has expired. Start a new demo session to continue.',
+            });
+            return;
+          }
+
+          if (!consumeGlobalDemoQuota()) {
+            sendJson(ws, {
+              type: 'error',
+              code: 'DEMO_GLOBAL_AI_CAP',
+              error: 'Public demo AI capacity is temporarily busy. Please try again later or sign up for a personal account.',
+            });
+            return;
+          }
+
+          const incremented = await prisma.user.updateMany({
+            where: {
+              id: caller.id,
+              isDemo: true,
+              demoAiMessagesUsed: { lt: env.DEMO_AI_MESSAGE_LIMIT },
+            },
+            data: { demoAiMessagesUsed: { increment: 1 } },
+          });
+
+          if (incremented.count !== 1) {
+            sendJson(ws, {
+              type: 'error',
+              code: 'DEMO_AI_LIMIT_REACHED',
+              error: `Demo AI limit reached (${env.DEMO_AI_MESSAGE_LIMIT} messages per session). Register a patient account to continue.`,
+            });
+            return;
+          }
+
+          demoAiRemaining = Math.max(
+            0,
+            env.DEMO_AI_MESSAGE_LIMIT - (caller.demoAiMessagesUsed + 1)
+          );
+        }
+
         let conversation = requestedConvId
           ? await prisma.conversation.findFirst({
               where: { id: requestedConvId, userId: authedUserId },
@@ -293,6 +364,7 @@ export function setupWebSocket(server: HttpServer): WebSocketServer {
           type: 'prakriti-answer-complete',
           conversationId: conversation.id,
           citations,
+          ...(demoAiRemaining !== undefined ? { demoAiRemaining } : {}),
         });
       } catch (err) {
         const isCancelled =

@@ -191,108 +191,118 @@ doctorRouter.get(
   }
 );
 
-// PUT /api/doctors/me -> update permitted details; credential changes trigger renewed PENDING review
-doctorRouter.put(
-  '/me',
-  requireAuth,
-  requireDoctorRole,
-  async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-    try {
-      const parsed = doctorUpdateSchema.safeParse(req.body);
-      if (!parsed.success) {
-        res.status(400).json({
-          message: 'Incorrect format',
-          error: parsed.error.errors,
-        });
-        return;
-      }
-
-      const current = await prisma.doctorProfile.findUnique({
-        where: { userId: req.auth!.userId },
-      });
-
-      if (!current) {
-        throw new AppError(404, 'DOCTOR_PROFILE_NOT_FOUND', 'Doctor profile not found');
-      }
-
-      if (current.verificationStatus === 'SUSPENDED') {
-        throw new AppError(
-          403,
-          'ACCOUNT_SUSPENDED',
-          'Suspended accounts cannot modify details. Contact administrator.'
-        );
-      }
-
-      const input = parsed.data;
-      const credentialsChanged =
-        (input.qualification !== undefined && input.qualification !== current.qualification) ||
-        (input.specialization !== undefined && input.specialization !== current.specialization) ||
-        (input.registrationNumber !== undefined &&
-          input.registrationNumber !== current.registrationNumber) ||
-        (input.registrationAuthority !== undefined &&
-          input.registrationAuthority !== current.registrationAuthority);
-
-      const shouldResetToPending =
-        credentialsChanged || current.verificationStatus === 'REJECTED';
-
-      const updated = await prisma.$transaction(async (tx) => {
-        const nextProfile = await tx.doctorProfile.update({
-          where: { id: current.id },
-          data: {
-            ...(input.fullName !== undefined ? { fullName: input.fullName } : {}),
-            ...(input.clinicName !== undefined ? { clinicName: input.clinicName } : {}),
-            ...(input.bio !== undefined ? { bio: input.bio } : {}),
-            ...(input.qualification !== undefined ? { qualification: input.qualification } : {}),
-            ...(input.specialization !== undefined ? { specialization: input.specialization } : {}),
-            ...(input.registrationNumber !== undefined
-              ? { registrationNumber: input.registrationNumber }
-              : {}),
-            ...(input.registrationAuthority !== undefined
-              ? { registrationAuthority: input.registrationAuthority }
-              : {}),
-            ...(shouldResetToPending
-              ? {
-                  verificationStatus: 'PENDING',
-                  reviewedById: null,
-                  reviewedAt: null,
-                  rejectionReason: null,
-                }
-              : {}),
-          },
-        });
-
-        await recordAuditLog(
-          {
-            actorUserId: req.auth!.userId,
-            action: shouldResetToPending
-              ? 'DOCTOR_CREDENTIALS_UPDATED_REQUIRES_REVIEW'
-              : 'DOCTOR_PROFILE_UPDATED',
-            resourceType: 'DoctorProfile',
-            resourceId: current.id,
-            metadata: {
-              credentialsChanged,
-              previousStatus: current.verificationStatus,
-              newStatus: nextProfile.verificationStatus,
-            },
-            ipAddress: req.ip ?? null,
-          },
-          tx
-        );
-
-        return nextProfile;
-      });
-
-      res.json({
-        message: shouldResetToPending
-          ? 'Profile updated and submitted for verification review'
-          : 'Profile updated',
-        doctorProfile: updated,
-      });
-    } catch (err) {
-      next(err);
+const updateDoctorProfileHandler = async (
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    if (req.auth?.isDemo) {
+      throw new AppError(
+        403,
+        'DEMO_READ_ONLY_CREDENTIALS',
+        'Account credentials and clinic registration settings cannot be edited in Demo Mode.'
+      );
     }
+
+    const parsed = doctorUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        message: 'Incorrect format',
+        error: parsed.error.errors,
+      });
+      return;
+    }
+
+    const current = await prisma.doctorProfile.findUnique({
+      where: { userId: req.auth!.userId },
+    });
+
+    if (!current) {
+      throw new AppError(404, 'DOCTOR_PROFILE_NOT_FOUND', 'Doctor profile not found');
+    }
+
+    if (current.verificationStatus === 'SUSPENDED') {
+      throw new AppError(
+        403,
+        'ACCOUNT_SUSPENDED',
+        'Suspended accounts cannot modify details. Contact administrator.'
+      );
+    }
+
+    const input = parsed.data;
+    const credentialsChanged =
+      (input.qualification !== undefined && input.qualification !== current.qualification) ||
+      (input.specialization !== undefined && input.specialization !== current.specialization) ||
+      (input.registrationNumber !== undefined &&
+        input.registrationNumber !== current.registrationNumber) ||
+      (input.registrationAuthority !== undefined &&
+        input.registrationAuthority !== current.registrationAuthority);
+
+    const shouldResetToPending =
+      credentialsChanged || current.verificationStatus === 'REJECTED';
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const nextProfile = await tx.doctorProfile.update({
+        where: { id: current.id },
+        data: {
+          ...(input.fullName !== undefined ? { fullName: input.fullName } : {}),
+          ...(input.clinicName !== undefined ? { clinicName: input.clinicName } : {}),
+          ...(input.bio !== undefined ? { bio: input.bio } : {}),
+          ...(input.qualification !== undefined ? { qualification: input.qualification } : {}),
+          ...(input.specialization !== undefined ? { specialization: input.specialization } : {}),
+          ...(input.registrationNumber !== undefined
+            ? { registrationNumber: input.registrationNumber }
+            : {}),
+          ...(input.registrationAuthority !== undefined
+            ? { registrationAuthority: input.registrationAuthority }
+            : {}),
+          ...(shouldResetToPending
+            ? {
+                verificationStatus: 'PENDING',
+                reviewedById: null,
+                reviewedAt: null,
+                rejectionReason: null,
+              }
+            : {}),
+        },
+      });
+
+      await recordAuditLog(
+        {
+          actorUserId: req.auth!.userId,
+          action: shouldResetToPending
+            ? 'DOCTOR_CREDENTIALS_UPDATED_REQUIRES_REVIEW'
+            : 'DOCTOR_PROFILE_UPDATED',
+          resourceType: 'DoctorProfile',
+          resourceId: current.id,
+          metadata: {
+            credentialsChanged,
+            previousStatus: current.verificationStatus,
+            newStatus: nextProfile.verificationStatus,
+          },
+          ipAddress: req.ip ?? null,
+        },
+        tx
+      );
+
+      return nextProfile;
+    });
+
+    res.json({
+      message: shouldResetToPending
+        ? 'Profile updated and submitted for verification review'
+        : 'Profile updated',
+      doctorProfile: updated,
+    });
+  } catch (err) {
+    next(err);
   }
-);
+};
+
+// PUT & PATCH /api/doctors/me -> update permitted details; credential changes trigger renewed PENDING review
+doctorRouter.put('/me', requireAuth, requireDoctorRole, updateDoctorProfileHandler);
+doctorRouter.patch('/me', requireAuth, requireDoctorRole, updateDoctorProfileHandler);
 
 // GET /api/doctors/dashboard -> VERIFIED doctor workspace overview (real DB-derived metrics & lists)
 doctorRouter.get(

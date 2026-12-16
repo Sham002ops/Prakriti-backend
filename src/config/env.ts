@@ -24,6 +24,11 @@ const envSchema = z.object({
     .string()
     .trim()
     .default('http://localhost:5173,https://prakriti-prikshan-client.vercel.app'),
+
+  DEMO_SESSION_TTL_MINUTES: z.coerce.number().int().min(5).max(180).default(60),
+  DEMO_AI_MESSAGE_LIMIT: z.coerce.number().int().min(0).max(25).default(5),
+  DEMO_ACTIVE_SESSION_CAP: z.coerce.number().int().min(5).max(500).default(50),
+  DEMO_GLOBAL_AI_HOURLY_CAP: z.coerce.number().int().min(10).max(2000).default(100),
 });
 
 export type AppEnv = z.infer<typeof envSchema>;

@@ -24,6 +24,10 @@ const mockPrisma = vi.hoisted(() => ({
     create: vi.fn(),
     update: vi.fn(),
   },
+  user: {
+    findUnique: vi.fn(),
+    updateMany: vi.fn(),
+  },
   $transaction: vi.fn(async (ops: Promise<unknown>[]) => Promise.all(ops)),
   $disconnect: vi.fn(),
 }));
@@ -166,5 +170,52 @@ describe('WebSocket Streaming & Single-Use Ticket Security', () => {
         }),
       })
     );
+  });
+
+  it('rejects demo AI prompts once the per-session limit is reached', async () => {
+    const rawTicket = 'c'.repeat(64);
+    mockPrisma.wsTicket.findUnique.mockResolvedValueOnce({
+      id: 'wt-demo-1',
+      usedAt: null,
+      expiresAt: new Date(Date.now() + 60_000),
+      user: {
+        id: 'demo-p-1',
+        role: 'USER',
+        isDemo: true,
+        demoExpiresAt: new Date(Date.now() + 60 * 60 * 1000),
+      },
+    });
+    mockPrisma.wsTicket.updateMany.mockResolvedValueOnce({ count: 1 });
+    mockPrisma.user.findUnique.mockResolvedValueOnce({
+      id: 'demo-p-1',
+      isDemo: true,
+      demoExpiresAt: new Date(Date.now() + 60 * 60 * 1000),
+      demoAiMessagesUsed: 5,
+    });
+    mockPrisma.user.updateMany.mockResolvedValueOnce({ count: 0 });
+
+    const received: Array<Record<string, unknown>> = [];
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBaseUrl}?ticket=${rawTicket}`, {
+        origin: 'http://localhost:5173',
+      });
+      ws.on('open', () => {
+        ws.send(JSON.stringify({ type: 'prakriti-doubt', question: '6th message test' }));
+      });
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+        received.push(msg);
+        if (msg.type === 'error') {
+          ws.close();
+        }
+      });
+      ws.on('close', () => resolve());
+      ws.on('error', reject);
+    });
+
+    expect(received[0]).toMatchObject({
+      type: 'error',
+      code: 'DEMO_AI_LIMIT_REACHED',
+    });
   });
 });

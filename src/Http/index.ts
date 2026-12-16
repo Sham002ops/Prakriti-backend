@@ -9,6 +9,7 @@ import { checkDatabaseReadiness, prisma } from '../db/prisma';
 import { AuthenticatedRequest, requireAdmin, requireAuth } from '../middleware/authMiddleware';
 import { AppError } from '../middleware/errorHandler';
 import { adminRouter } from '../modules/admin/adminRoutes';
+import { demoRouter } from '../modules/auth/demoRoutes';
 import { appointmentRouter } from '../modules/clinical/appointmentRoutes';
 import { consultationRouter } from '../modules/clinical/consultationRoutes';
 import { followUpRouter } from '../modules/clinical/followUpRoutes';
@@ -272,6 +273,9 @@ router.get('/me', requireAuth, async (req: AuthenticatedRequest, res: Response, 
         username: true,
         email: true,
         role: true,
+        isDemo: true,
+        demoExpiresAt: true,
+        demoAiMessagesUsed: true,
         createdAt: true,
         doctorProfile: {
           select: {
@@ -294,6 +298,15 @@ router.get('/me', requireAuth, async (req: AuthenticatedRequest, res: Response, 
         email: user.email,
         role: user.role,
         createdAt: user.createdAt,
+        isDemo: user.isDemo,
+        ...(user.isDemo
+          ? {
+              demoExpiresAt: user.demoExpiresAt?.toISOString(),
+              demoAiLimit: env.DEMO_AI_MESSAGE_LIMIT,
+              demoAiUsed: user.demoAiMessagesUsed,
+              ...(user.role === 'USER' ? { fullName: 'Demo Patient' } : {}),
+            }
+          : {}),
         ...(user.doctorProfile
           ? {
               doctorVerificationStatus: user.doctorProfile.verificationStatus,
@@ -368,6 +381,7 @@ router.post(
   }
 );
 
+router.use('/auth', demoRouter);
 router.use('/doctors', doctorRouter);
 router.use('/admin', adminRouter);
 router.use('/patients', patientRouter);
